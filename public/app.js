@@ -6,8 +6,11 @@ const area=(label,name,options='')=>`<label>${label}<textarea name="${name}" req
 const form=(id,label,fields,submit)=>`<section class="panel slide"><h2>${label}</h2><form class="stack" data-form="${id}">${fields}<div><button class="primary">${submit}</button></div></form></section>`;
 const empty=s=>`<p class="empty">${s}</p>`;
 const actionId=()=>state.item?.id;
+const actionPage=location.pathname==='/auth/action';
+const emailAction=actionPage?Object.fromEntries(new URLSearchParams(location.search)):null;
+if(actionPage)history.replaceState(null,'','/auth/action');
 let slug=location.pathname.match(/^\/c\/([a-z0-9-]+)\/?$/)?.[1]||'';
-let state={me:null,hub:null,view:'hub',back:'hub',item:null,authMode:'signup',afterAuth:'hub',filter:'all',challenge:null,authEmail:''};
+let state={me:null,hub:null,view:'hub',back:'hub',item:null,authMode:'signup',afterAuth:'hub',filter:'all',mail:null,authEmail:''};
 let flashTimer;
 function flash(s,err=false){notice.textContent=s;notice.className=err?'err':'';clearTimeout(flashTimer);flashTimer=setTimeout(()=>{notice.textContent=''},6000);}
 async function api(path,data){
@@ -23,18 +26,26 @@ function home(){
 }
 function auth(){
  const signup=state.authMode==='signup',recover=state.authMode==='recover';
- if(state.challenge)return form('verify','Check your email',
-  '<p class="muted">If eligible, you’ll receive a six-digit code. It expires after 10 minutes. Never share the code.</p>'+
-  input('Verification code','code','inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6"'),
-  'Verify and sign in')+'<p>'+button('Back or request a new code','auth',state.authMode,'ghost')+'</p>';
+ if(state.mail){
+  const reset=state.mail==='recovery';
+  return `<section class="panel"><h2>Check your email</h2><p class="muted">${reset?'If there’s a matching account, you’ll get a password reset link.':'Open the verification link from FanPulse, then return and sign in with your password. If you already verified your email, just sign in.'}</p>${button('Return to sign in','auth','signin','primary')}</section>`;
+ }
  const emailOptions='type="email" autocomplete="email" maxlength="150" value="'+esc(state.authEmail)+'"';
  return form('auth',signup?'Create your account':recover?'Reset your password':'Welcome back',
  (signup?input('Display name','name','autocomplete="name" maxlength="60"'):'')+input('Email','email',emailOptions)+
- input(recover?'New password':'Password','password',signup||recover?'type="password" minlength="12" maxlength="160" autocomplete="new-password"':'type="password" maxlength="160" autocomplete="current-password"')+
- ((signup||recover)?'<p class="muted">We use your email to send a verification code. It isn’t shown to other fans.</p>':''),
- signup||recover?'Send verification code':'Sign in')+
+ (recover?'':input('Password','password',signup?'type="password" minlength="12" maxlength="160" autocomplete="new-password"':'type="password" maxlength="160" autocomplete="current-password"'))+
+ ((signup||recover)?'<p class="muted">Firebase sends the email link for FanPulse. Other members can’t see your email.</p>':''),
+ signup?'Send verification link':recover?'Send reset link':'Sign in')+
  '<div class="cluster slide">'+button(signup||recover?'Back to sign in':'New here? Create an account','auth',signup||recover?'signin':'signup','ghost')+
  (!recover&&!signup?button('Forgot password?','auth','recover','ghost'):'')+'</div>';
+}
+function emailActionView(){
+ if(!emailAction?.oobCode||!['verifyEmail','resetPassword'].includes(emailAction.mode))
+  return '<div class="wrap"><section class="panel"><h1>Link unavailable</h1><p>Request a new verification or password reset link from FanPulse.</p><a href="/">Go to FanPulse</a></section></div>';
+ const reset=emailAction.mode==='resetPassword';
+ return '<div class="wrap">'+form('emailaction',reset?'Choose a new password':'Confirm your FanPulse email',
+ reset?input('New password','password','type="password" minlength="12" maxlength="160" autocomplete="new-password"'):'<p>Continue only if you asked to create a FanPulse account.</p>',
+ reset?'Reset password':'Verify email')+'</div>';
 }
 function hub(){
  const {hub:h,groups,actions}=state.hub;
@@ -65,7 +76,7 @@ async function inbox(){const r=await api('hub/'+slug+'/inbox');state.item=r.pitc
 async function group(id){state.item=await api('group/'+id);state.view='group';}
 async function pitch(id){state.item=await api('pitch/'+id);state.view='pitch';}
 async function click(a,id){
- if(a==='auth'){if(state.view!=='auth')state.afterAuth=state.view;state.authMode=id;state.challenge=null;state.view='auth';}
+ if(a==='auth'){if(state.view!=='auth')state.afterAuth=state.view;state.authMode=id;state.mail=null;state.view='auth';}
  if(a==='logout'){await api('logout',{});state.view='hub';await refresh();}
  if(a==='create'&&!needs('create'))state.view='create';
  if(a==='hub'){await refresh();state.view='hub';}
@@ -85,7 +96,7 @@ async function click(a,id){
  paint();
 }
 async function finishAuth(){
- state.challenge=null;state.authEmail='';await refresh();
+ state.mail=null;state.authEmail='';await refresh();
  const [v,id]=state.afterAuth.split(':');state.view='hub';
  if(id){await click(v,id);return;}
  state.view=['create','private'].includes(v)?v:'hub';paint();
@@ -97,9 +108,10 @@ root.addEventListener('submit',async e=>{
  switch(f.dataset.form){
  case 'auth':{
  state.authEmail=a.email;const r=await api('auth',{...a,mode:state.authMode});
- if(r.verificationRequired){state.challenge=r.challenge;paint();return;}
+ if(r.mail){state.mail=r.mail;paint();return;}
  await finishAuth();return;}
- case 'verify':await api('auth/verify',{challenge:state.challenge,code:a.code});await finishAuth();return;
+ case 'emailaction':await api('auth/action',{mode:emailAction.mode,code:emailAction.oobCode,password:a.password});
+ emailAction.oobCode='';root.innerHTML='<div class="wrap"><section class="panel"><h1>All set</h1><p>You can now sign in with your password.</p><a href="/?signin=1">Go to sign in</a></section></div>';return;
  case 'create':{const r=await api('hubs',a);location.assign('/c/'+r.slug);return;}
  case 'newgroup':await api('hub/'+slug+'/groups',a);await refresh();state.view='hub';flash('Community created.');break;
  case 'private':await api('hub/'+slug+'/pitches',{...a,kind:'private'});state.view='hub';flash('Private pitch sent to the creator.');break;
@@ -111,4 +123,4 @@ root.addEventListener('submit',async e=>{
  }paint();
  }catch(err){flash(err.message,true)}finally{submit.disabled=false;}
 });
-try{await refresh();paint()}catch(err){root.setAttribute('aria-busy','false');root.innerHTML=`<div class="wrap"><h1>FanPulse AI</h1><p>${esc(err.message)}</p><a href="/">Go to the home page</a></div>`;}
+if(actionPage){root.innerHTML=emailActionView();root.setAttribute('aria-busy','false');}else try{await refresh();if(location.search==='?signin=1'&&!state.me.user){state.view='auth';state.authMode='signin';}paint()}catch(err){root.setAttribute('aria-busy','false');root.innerHTML=`<div class="wrap"><h1>FanPulse AI</h1><p>${esc(err.message)}</p><a href="/">Go to the home page</a></div>`;}

@@ -11,15 +11,20 @@ npm test
 npm start
 ```
 
-Open http://localhost:3000. The homepage runs without keys; creating or recovering an account requires the email configuration below. The test suite supplies an isolated mock email transport automatically. It does not deliver to real inboxes. Local data lives in `data/fanpulse.sqlite`; backup it before replacing or migrating a deployed service. Do not publish that directory.
+Open http://localhost:3000. The homepage runs without keys; creating or recovering an account requires the Firebase configuration below. The test suite supplies an isolated mock email transport automatically. It does not deliver to real inboxes. Local data lives in `data/fanpulse.sqlite`; backup it before replacing or migrating a deployed service. Do not publish that directory.
 
-### Email verification and password reset
+### Firebase first-time email verification
 
-1. Create a Resend account and [verify a sender domain you control](https://resend.com/docs/dashboard/domains/introduction). Its [free tier](https://resend.com/pricing) is subject to quotas. A test sender isn't a public launch sender.
-2. Copy `.env.example` to `.env`. Set `AUTH_OTP_SECRET` to a newly generated 32-byte secret (for example, `openssl rand -hex 32`), set a sending-only `RESEND_API_KEY`, and set `MAIL_FROM` to an address on the verified sender domain. For a hosted app use the host’s secret manager instead of committing an env file. Do not send credentials in chat or email.
-3. Run `npm run build && node --env-file=.env scripts/server.mjs`. Create an account with a real mailbox you control. Verify its email once, then sign out and sign in again with the password. Test password recovery separately and confirm a second existing session is revoked. For a pre-verification account, the first successful password check requires email verification before issuing a new session.
+A new user signs up with email and password. Firebase sends a one-time **verification link** from its own domain. After verification, the user signs in with the password. This is not Firebase’s passwordless email-link sign-in feature. The app does not store Firebase passwords, ID tokens, or refresh tokens.
 
-Codes are single-use, expire after 10 minutes and stop after five incorrect attempts. The app stores a keyed digest, not the code. It rate-limits requests and has a provider quota guard. An absent sender fails closed. This is email ownership verification, not phishing-resistant MFA.
+1. In [Firebase Console](https://console.firebase.google.com/), create a project on the **Spark** plan. Analytics is optional and not needed for FanPulse.
+2. Open **Authentication → Sign-in method** and enable **Email/Password**. Leave passwordless **Email link** disabled. Enforce a minimum 12-character password in **Authentication → Settings → Password policy**. Keep email enumeration protection on.
+3. Under **Authentication → Settings → Authorized domains**, add the site's hostname without `https://`; for local development add `localhost` when testing locally.
+4. In **Authentication → Templates**, choose **Customize action URL** and set it to the exact hosted FanPulse origin followed by `/auth/action`. The handler confirms verification links and resets passwords on the app’s own origin; password reset revokes FanPulse sessions. Whenever possible, name the project FanPulse and use the built-in Firebase sending domain. No purchased domain or custom SMTP is needed.
+5. Get the **Web API Key** from **Project settings → General** and configure it as `FIREBASE_WEB_API_KEY` in your host. Do not commit real config, Firebase service-account keys, or any passwords. For local testing, copy `.env.example` to `.env` and run `npm run build && node --env-file=.env scripts/server.mjs`.
+6. Keep the Site private while you verify two real mailboxes you control, confirm returning sign-in, test password reset and check that the earlier session stops working. The app fails closed without Firebase configuration. See [Firebase Authentication limits](https://firebase.google.com/docs/auth/limits); Spark quotas are not unlimited.
+
+A FanPulse session lasts up to an hour. The app’s own password reset revokes FanPulse sessions immediately; external administrative changes can take up to that session lifetime to reach the app. Legacy preview accounts are deliberately **not linked automatically** by a matching email. Treat any old preview data as private and audit or separate it before allowing public access. No Firebase service-account key is needed.
 
 ### Demo workflow
 

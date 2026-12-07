@@ -7,22 +7,24 @@ const enc=new TextEncoder();
 const uuid=()=>crypto.randomUUID();
 const hex=b=>Array.from(new Uint8Array(b),x=>x.toString(16).padStart(2,'0')).join('');
 const digest=async s=>hex(await crypto.subtle.digest('SHA-256',enc.encode(s)));
-const derive=async(p,s)=>hex(await crypto.subtle.deriveBits({name:'PBKDF2',hash:'SHA-256',salt:enc.encode(s),iterations:100000},await crypto.subtle.importKey('raw',enc.encode(p),'PBKDF2',false,['deriveBits']),256));
-const mailReady=env=>/^([a-f0-9]{64,128})$/i.test(env.AUTH_OTP_SECRET||'')&&!!env.RESEND_API_KEY&&!!env.MAIL_FROM;
-const macFor=async(secret,s)=>{
- const key=await crypto.subtle.importKey('raw',enc.encode(secret),{name:'HMAC',hash:'SHA-256'},false,['sign']);
- return hex(await crypto.subtle.sign('HMAC',key,enc.encode(s)));
-};
-const pin=()=>{
- const a=new Uint32Array(1);do{crypto.getRandomValues(a);}while(a[0]>=4294000000);
- return String(a[0]%1000000).padStart(6,'0');
-};
-async function deliverCode(env,email,code,challenge){
- const res=await fetch('https://api.resend.com/emails',{method:'POST',redirect:'error',signal:AbortSignal.timeout(9000),headers:{'content-type':'application/json','authorization':'Bearer '+env.RESEND_API_KEY,'idempotency-key':'fanpulse-otp/'+challenge},body:JSON.stringify({from:env.MAIL_FROM,to:[email],subject:'Your FanPulse verification code',text:'Your FanPulse code is '+code+'. It expires in 10 minutes and can only be used once. Never share it. If you did not request this code, ignore this email.'})}).catch(()=>null);
- if(!res?.ok)stop(503,'Verification email is unavailable right now. Try again in a few minutes.');
-}
+const firebaseReady=env=>/^[A-Za-z0-9_-]{20,100}$/.test(env.FIREBASE_WEB_API_KEY||'');
 const passwordOk=(p,min)=>typeof p==='string'&&p.length>=min&&p.length<=160;
-const safeEqual=(a,b)=>{let x=a.length^b.length;for(let i=0;i<a.length;i++)x|=a.charCodeAt(i)^(b.charCodeAt(i)||0);return x===0};
+async function firebase(env,operation,data){
+ const u=new URL('https://identitytoolkit.googleapis.com/v1/accounts:'+operation);
+ u.searchParams.set('key',env.FIREBASE_WEB_API_KEY);
+ const r=await fetch(u,{method:'POST',redirect:'error',signal:AbortSignal.timeout(8000),headers:{'content-type':'application/json'},body:JSON.stringify(data)}).catch(()=>null);
+ requireThat(r,503,'Sign-in service unavailable. Try again in a few minutes.');
+ const f=await r.json().catch(()=>null);
+ requireThat(f,503,'Sign-in service unavailable. Try again in a few minutes.');
+ if(r.ok)return f;
+ const code=String(f.error?.message||'').split(/[: ]/)[0];
+ if(code==='TOO_MANY_ATTEMPTS_TRY_LATER'||r.status===429)stop(429,'Too many attempts. Try again later.');
+ if(['INVALID_PASSWORD','EMAIL_NOT_FOUND','INVALID_LOGIN_CREDENTIALS','USER_DISABLED','INVALID_ID_TOKEN','TOKEN_EXPIRED'].includes(code))stop(401,'Incorrect email or password, or sign-in expired.');
+ if(code==='EMAIL_EXISTS')stop(409,'Sign in or use Forgot password.');
+ if(code==='WEAK_PASSWORD'||code==='PASSWORD_DOES_NOT_MEET_REQUIREMENTS')stop(400,'Choose a longer or stronger password.');
+ if(code==='INVALID_OOB_CODE'||code==='EXPIRED_OOB_CODE')stop(400,'This email link is invalid or expired. Request a new one.');
+ stop(503,'Sign-in service is not ready. Try again in a few minutes.');
+}
 const cookie=(v,url,max)=>'fanpulse='+v+'; Path=/; HttpOnly; SameSite=Lax; Max-Age='+max+(url.protocol==='https:'?'; Secure':'');
 const clean=(v,min,max)=>{requireThat(typeof v==='string',400,'Please fill in the required fields.');const s=v.trim();requireThat(s.length>=min&&s.length<=max,400,'Use '+min+' to '+max+' characters.');return s};
 async function body(req){
@@ -48,10 +50,10 @@ export default {async fetch(req,env){
  if(url.protocol!=='https:'&&!['localhost','127.0.0.1','[::1]'].includes(url.hostname))return json({error:'HTTPS is required.'},400);
  if(!path.startsWith('/api/')){
   if(method!=='GET'&&method!=='HEAD')return new Response(null,{status:405});
-  const name=path==='/'||/^\/c\/[a-z0-9-]+\/?$/.test(path)?'index.html':path.slice(1);
+  const name=path==='/'||path==='/auth/action'||/^\/c\/[a-z0-9-]+\/?$/.test(path)?'index.html':path.slice(1);
   const types={'index.html':'text/html','app.js':'text/javascript','style.css':'text/css','icon.svg':'image/svg+xml'};
   if(!Object.hasOwn(types,name))return new Response('Not found',{status:404,headers:h});
-  return new Response(method==='HEAD'?null:assets[name],{headers:{...h,'content-type':types[name]+'; charset=utf-8','cache-control':name==='index.html'?'no-cache':'public, max-age=300'}});
+  return new Response(method==='HEAD'?null:assets[name],{headers:{...h,'content-type':types[name]+'; charset=utf-8','cache-control':path==='/auth/action'?'no-store':name==='index.html'?'no-cache':'public, max-age=300'}});
  }
  requireThat(env.DB,503,'The database is not connected.');
  const sql=(q,...args)=>env.DB.prepare(q).bind(...args);
@@ -61,7 +63,7 @@ export default {async fetch(req,env){
  if(method==='POST')requireThat(req.headers.get('origin')===url.origin&&req.headers.get('sec-fetch-site')!=='cross-site',403,'This request must come from FanPulse.');
  const sess=req.headers.get('cookie')?.match(/(?:^|;\s*)fanpulse=([a-f0-9]{64})(?:;|$)/)?.[1];
  const sessionHash=sess?await digest(sess):null;
- const me=sessionHash?await first('SELECT u.id,u.name FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires>? AND u.email_verified=1',sessionHash,now):null;
+ const me=sessionHash?await first('SELECT u.id,u.name FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires>? AND u.email_verified=1 AND u.firebase_uid IS NOT NULL',sessionHash,now):null;
  const login=()=>{requireThat(me,401,'Sign in first.');return me};
  const owner=(hub)=>{login();requireThat(hub.owner===me.id,403,'Only the hub owner can do that.')};
  const hubBy=async slug=>{const v=await first('SELECT * FROM hubs WHERE slug=?',slug);requireThat(v,404,'Creator hub not found.');return v};
@@ -69,73 +71,82 @@ export default {async fetch(req,env){
  const pitchBy=async id=>{const v=await first('SELECT p.*,h.owner FROM pitches p JOIN hubs h ON h.id=p.hub WHERE p.id=?',id);requireThat(v,404,'Pitch not found.');return v};
  const readPitch=async p=>requireThat(me&&(p.owner===me.id||(!p.hidden&&(p.author===me.id||(p.kind==='idea'&&await member(p.group_id))))),404,'Pitch not found.');
  const parse=p=>({...p,review:p.review?JSON.parse(p.review):null});
- if(path==='/api/health'&&method==='GET'){await first('SELECT email_verified FROM users LIMIT 1');await first('SELECT id FROM auth_challenges LIMIT 1');await first('SELECT pitch FROM reports LIMIT 1');return json({ok:true});}
+ if(path==='/api/health'&&method==='GET'){await first('SELECT firebase_uid FROM users LIMIT 1');await first('SELECT id FROM auth_challenges LIMIT 1');await first('SELECT pitch FROM reports LIMIT 1');return json({ok:true});}
  if(path==='/api/me'&&method==='GET')return json({user:me,hubs:me?await all('SELECT slug,title FROM hubs WHERE owner=? ORDER BY title',me.id):[],ai:me?!!(env.AI_API_URL&&env.AI_API_KEY&&env.AI_MODEL):false});
- const issueSession=async(u,expectedHash)=>{
+ const issueSession=async u=>{
   if(sessionHash)await run('DELETE FROM sessions WHERE token=?',sessionHash);
+  await run('DELETE FROM sessions WHERE expires<=?',now);
   const token=hex(crypto.getRandomValues(new Uint8Array(32)));
-  const r=await run('INSERT INTO sessions SELECT ?,id,? FROM users WHERE id=? AND hash=? AND email_verified=1',await digest(token),now+604800000,u.id,expectedHash);
-  requireThat(r.meta.changes===1,401,'Sign in again.');
-  return json({user:{id:u.id,name:u.name}},200,{'set-cookie':cookie(token,url,604800)});
+  await run('INSERT INTO sessions VALUES(?,?,?)',await digest(token),u.id,now+3600000);
+  return json({user:{id:u.id,name:u.name}},200,{'set-cookie':cookie(token,url,3600)});
  };
  if(path==='/api/auth'&&method==='POST'){
+  requireThat(firebaseReady(env),503,'Email sign-in is not configured yet.');
   const a=await body(req);requireThat(['signup','signin','recover'].includes(a.mode),400,'Invalid sign-in mode.');
   const email=clean(a.email,5,150).toLowerCase();
   requireThat(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email),400,'Enter a valid email.');
-  requireThat(passwordOk(a.password,a.mode==='signin'?1:12),400,'Use a password of the required length.');
-  const emailKey=await digest(email),ipKey=await digest(peer);
+  if(a.mode!=='recover')requireThat(passwordOk(a.password,a.mode==='signup'?12:1),400,'Use a password of the required length.');
+  const ipKey=await digest(peer),emailKey=await digest(email);
   await limit('auth-ip:'+ipKey,30,900000);await limit('auth-user:'+emailKey,12,900000);
-  const u=await first('SELECT id,name,salt,hash,email_verified FROM users WHERE email=?',email);
-  if(a.mode==='signin'){
-   const trial=await derive(a.password,u?.salt||'fanpulse-pad');
-   requireThat(u&&safeEqual(trial,u.hash),401,'Incorrect email or password.');
-   if(u.email_verified)return issueSession(u,u.hash);
+  async function sendLink(requestType,idToken){
+   const cooled=await run('INSERT INTO limits(bucket,hits,expires) VALUES(?,1,?) ON CONFLICT(bucket) DO UPDATE SET hits=1,expires=excluded.expires WHERE limits.expires<=?','mail-cooldown:'+emailKey+':'+requestType,now+60000,now);
+   if(!cooled.meta.changes)stop(429,'Please wait a minute before requesting a new email.');
+   await limit('mail-ip:'+ipKey,10,3600000);
+   await limit('mail-global:'+requestType,requestType==='PASSWORD_RESET'?120:800,86400000);
+   await run('DELETE FROM limits WHERE expires<=?',now);
+   try{await firebase(env,'sendOobCode',{requestType,...(idToken?{idToken}:{email}),continueUrl:url.origin+'/'});}
+   catch(e){if(!(requestType==='PASSWORD_RESET'&&e.status===401))throw e;}
   }
-  requireThat(mailReady(env),503,'Email verification is not configured. No account was created or changed.');
-  const name=a.mode==='signup'?clean(a.name,2,60):null;
-  await limit('otp-send-ip:'+ipKey,8,3600000);await limit('otp-send-user:'+emailKey,4,3600000);
-  const cooldown=await run('INSERT INTO limits(bucket,hits,expires) VALUES(?,1,?) ON CONFLICT(bucket) DO UPDATE SET hits=1,expires=excluded.expires WHERE limits.expires<=?', 'otp-cooldown:'+emailKey,now+60000,now);
-  requireThat(cooldown.meta.changes===1,429,'Please wait a minute before asking for another code.');
-  const id=uuid(),fake=(a.mode==='recover'&&!u)||(a.mode==='signup'&&u);
-  if(fake)return json({verificationRequired:true,challenge:id},202);
-  const code=pin(),mac=await macFor(env.AUTH_OTP_SECRET,id+':'+code);
-  const salt=a.mode==='signin'?u.salt:uuid();
-  const hash=a.mode==='signin'?u.hash:await derive(a.password,salt);
-  const payload=JSON.stringify({mode:a.mode,email,name,salt,hash,userId:u?.id||null,previousHash:u?.hash||null});
-  const r=await run('INSERT INTO auth_challenges(id,email_key,mac,payload,expires,attempts) VALUES(?,?,?,?,?,0) ON CONFLICT(email_key) DO UPDATE SET id=excluded.id,mac=excluded.mac,payload=excluded.payload,expires=excluded.expires,attempts=0 WHERE auth_challenges.expires<=?',id,emailKey,mac,payload,now+600000,now+540000);
-  requireThat(r.meta.changes===1,429,'Please wait a minute before asking for another code.');
-  await run('DELETE FROM auth_challenges WHERE expires<=?',now);
-  await run('DELETE FROM sessions WHERE expires<=?',now);
-  await run('DELETE FROM limits WHERE expires<=?',now);
-  try{await limit('otp-provider',75,86400000);await deliverCode(env,email,code,id);}
-  catch(e){await run('DELETE FROM auth_challenges WHERE id=?',id);throw e;}
-  return json({verificationRequired:true,challenge:id},202);
+  if(a.mode==='recover'){
+   await sendLink('PASSWORD_RESET');
+   return json({mail:'recovery'},202);
+  }
+  if(a.mode==='signup'){
+   const name=clean(a.name,2,60);
+   await limit('signup:'+ipKey,8,3600000);
+   try{
+    const created=await firebase(env,'signUp',{email,password:a.password,returnSecureToken:true});
+    requireThat(typeof created.idToken==='string',503,'Sign-in service returned an invalid response.');
+    await firebase(env,'update',{idToken:created.idToken,displayName:name,returnSecureToken:false});
+    await sendLink('VERIFY_EMAIL',created.idToken);
+   }catch(e){if(e.status!==409)throw e;}
+   return json({mail:'verification'},202);
+  }
+  const loginResult=await firebase(env,'signInWithPassword',{email,password:a.password,returnSecureToken:true});
+  requireThat(typeof loginResult.idToken==='string',503,'Sign-in service returned an invalid response.');
+  const checked=(await firebase(env,'lookup',{idToken:loginResult.idToken})).users?.[0];
+  requireThat(checked&&typeof checked.localId==='string'&&checked.localId===loginResult.localId&&checked.email?.toLowerCase()===email,401,'Sign-in could not be verified.');
+  if(![true,'true'].includes(checked.emailVerified)){
+   try{await sendLink('VERIFY_EMAIL',loginResult.idToken);}catch(e){if(e.status!==429)throw e;}
+   return json({mail:'verification'},202);
+  }
+  let u=await first('SELECT id,name FROM users WHERE firebase_uid=? AND email=?',checked.localId,email);
+  if(!u){
+   const id=uuid(),name=(typeof checked.displayName==='string'?checked.displayName.trim().slice(0,60):'')||'FanPulse member';
+   await run('INSERT OR IGNORE INTO users(id,email,name,salt,hash,email_verified,firebase_uid) VALUES(?,?,?,?,?,1,?)',id,email,name,'','',checked.localId);
+   u=await first('SELECT id,name FROM users WHERE firebase_uid=? AND email=?',checked.localId,email);
+   requireThat(u,409,'This email matches an earlier preview account. Contact the site owner for help.');
+  }
+  return issueSession(u);
  }
- if(path==='/api/auth/verify'&&method==='POST'){
-  const a=await body(req);
-  requireThat(typeof a.challenge==='string'&&/^[a-f0-9-]{36}$/.test(a.challenge)&&typeof a.code==='string'&&/^\d{6}$/.test(a.code),400,'Enter the six-digit email code.');
-  requireThat(mailReady(env),503,'Email verification is not configured.');
-  await limit('otp-try-ip:'+await digest(peer),40,900000);
-  const mac=await macFor(env.AUTH_OTP_SECRET,a.challenge+':'+a.code);
-  const record=await first('UPDATE auth_challenges SET attempts=attempts+1, expires=CASE WHEN mac=? THEN 0 ELSE expires END WHERE id=? AND expires>? AND attempts<5 RETURNING expires,payload',mac,a.challenge,now);
-  requireThat(record?.expires===0,401,'Invalid or expired code. Request a new code if needed.');
-  await run('DELETE FROM auth_challenges WHERE id=?',a.challenge);
-  const p=JSON.parse(record.payload);
-  let u;
-  if(p.mode==='signup'){
-   const id=uuid();
-   const created=await run('INSERT INTO users(id,email,name,salt,hash,email_verified) VALUES(?,?,?,?,?,1) ON CONFLICT(email) DO NOTHING',id,p.email,p.name,p.salt,p.hash);
-   requireThat(created.meta.changes===1,401,'Sign in again.');
-   u={id,name:p.name};
-  }else{
-   const current=await first('SELECT id,name,hash FROM users WHERE id=? AND email=?',p.userId,p.email);
-   requireThat(current&&safeEqual(current.hash,p.previousHash),401,'Sign in again.');
-   const changed=await run('UPDATE users SET salt=?,hash=?,email_verified=1 WHERE id=? AND hash=?',p.salt,p.hash,current.id,p.previousHash);
-   requireThat(changed.meta.changes===1,401,'Sign in again.');
-   await run('DELETE FROM sessions WHERE user_id=?',current.id);
-   u=current;
+ if(path==='/api/auth/action'&&method==='POST'){
+  requireThat(firebaseReady(env),503,'Email sign-in is not configured yet.');
+  const a=await body(req);const oobCode=clean(a.code,12,1024);
+  requireThat(/^[A-Za-z0-9_-]+$/.test(oobCode),400,'Invalid email link.');
+  await limit('mail-action:'+await digest(peer),24,900000);
+  if(a.mode==='verifyEmail'){
+   const verified=await firebase(env,'update',{oobCode});
+   requireThat([true,'true'].includes(verified.emailVerified),400,'Email verification could not be confirmed.');
+   return json({ok:true});
   }
-  return issueSession(u,p.hash);
+  if(a.mode==='resetPassword'){
+   requireThat(passwordOk(a.password,12),400,'Use a password of the required length.');
+   const reset=await firebase(env,'resetPassword',{oobCode,newPassword:a.password});
+   requireThat(typeof reset.email==='string',503,'Password reset response could not be verified.');
+   await run('DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE email=? AND firebase_uid IS NOT NULL)',reset.email.toLowerCase());
+   return json({ok:true},200,{'set-cookie':cookie('',url,0)});
+  }
+  stop(400,'This email link type is not supported.');
  }
  if(path==='/api/logout'&&method==='POST'){if(sessionHash)await run('DELETE FROM sessions WHERE token=?',sessionHash);return json({ok:true},200,{'set-cookie':cookie('',url,0)});}
  if(path==='/api/hubs'&&method==='POST'){
